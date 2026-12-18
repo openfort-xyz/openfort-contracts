@@ -93,10 +93,15 @@ contract OpenfortPaymasterV2 is BaseOpenfortPaymaster {
 
     /**
      * Return current paymaster's deposit on the EntryPoint for a given depositor address.
-     * Owner deposit is all deposited funds that are not part of other depositors.
+     * Owner deposit is tracked explicitly and also reflects any unallocated EntryPoint surplus
+     * (without ever underflowing or exposing other depositors' balances).
      */
     function getDepositFor(address _depositor) public view returns (uint256) {
-        if (_depositor == owner()) return (entryPoint.balanceOf(address(this)) - totalDepositorBalances);
+        if (_depositor == owner()) {
+            uint256 epBalance = entryPoint.balanceOf(address(this));
+            uint256 otherDepositorBalances = totalDepositorBalances - depositorBalances[_depositor];
+            return epBalance > otherDepositorBalances ? epBalance - otherDepositorBalances : 0;
+        }
         return depositorBalances[_depositor];
     }
 
@@ -114,7 +119,6 @@ contract OpenfortPaymasterV2 is BaseOpenfortPaymaster {
         uint256 requiredPreFund
     )
         internal
-        view
         override
         returns (bytes memory context, uint256 validationData)
     {
@@ -128,11 +132,16 @@ contract OpenfortPaymasterV2 is BaseOpenfortPaymaster {
             return ("", Helpers._packValidationData(true, validUntil, validAfter));
         }
 
-        if (strategy.depositor != owner() && requiredPreFund > depositorBalances[strategy.depositor]) {
-            revert OpenfortErrorsAndEvents.InsufficientBalance(requiredPreFund, depositorBalances[strategy.depositor]);
+        uint256 maxOpCost = requiredPreFund + (postOpGas * userOp.maxFeePerGas);
+        uint256 currentBalance = depositorBalances[strategy.depositor];
+        if (maxOpCost > currentBalance) {
+            revert OpenfortErrorsAndEvents.InsufficientBalance(maxOpCost, currentBalance);
         }
 
-        context = abi.encode(userOp.sender, strategy, userOp.maxFeePerGas, userOp.maxPriorityFeePerGas);
+        depositorBalances[strategy.depositor] = currentBalance - maxOpCost;
+        totalDepositorBalances -= maxOpCost;
+
+        context = abi.encode(userOp.sender, strategy, userOp.maxFeePerGas, userOp.maxPriorityFeePerGas, maxOpCost);
 
         // If the parsePaymasterAndData was signed by the owner of the paymaster
         // return the context and validity (validUntil, validAfter).
@@ -140,17 +149,17 @@ contract OpenfortPaymasterV2 is BaseOpenfortPaymaster {
     }
 
     /*
-     * For ERC20 modes (DynamicRate and FixedRate), transfer the right amount of tokens from the sender to the designated recipient
+     * For ERC20 modes (DynamicRate and FixedRate), transfer the right amount of tokens from the sender to the designated recipient.
+     * Settles the depositor's reserved maxOpCost across all PostOpMode values, including PostOpMode.postOpReverted.
      */
     function _postOp(PostOpMode mode, bytes calldata context, uint256 actualGasCost) internal override {
-        if (mode == PostOpMode.postOpReverted) {
-            emit PostOpReverted(context, actualGasCost);
-            // Do nothing here to not revert the whole bundle and harm reputation - From ethInfinitism
-            return;
-        }
-
-        (address sender, PolicyStrategy memory strategy, uint256 maxFeePerGas, uint256 maxPriorityFeePerGas) =
-            abi.decode(context, (address, PolicyStrategy, uint256, uint256));
+        (
+            address sender,
+            PolicyStrategy memory strategy,
+            uint256 maxFeePerGas,
+            uint256 maxPriorityFeePerGas,
+            uint256 maxOpCost
+        ) = abi.decode(context, (address, PolicyStrategy, uint256, uint256, uint256));
 
         // Getting OP gas price
         uint256 opGasPrice;
@@ -165,23 +174,25 @@ contract OpenfortPaymasterV2 is BaseOpenfortPaymaster {
 
         uint256 actualOpCost = actualGasCost + (postOpGas * opGasPrice);
 
-        if (strategy.paymasterMode == Mode.DynamicRate) {
+        if (mode == PostOpMode.postOpReverted) {
+            emit PostOpReverted(context, actualGasCost);
+        } else if (strategy.paymasterMode == Mode.DynamicRate) {
             uint256 actualTokenCost = actualOpCost * strategy.exchangeRate;
-            if (mode != PostOpMode.postOpReverted) {
-                emit GasPaidInERC20(address(strategy.erc20Token), actualOpCost, actualTokenCost);
-                IERC20(strategy.erc20Token).safeTransferFrom(sender, strategy.depositor, actualTokenCost);
-            }
+            emit GasPaidInERC20(address(strategy.erc20Token), actualOpCost, actualTokenCost);
+            IERC20(strategy.erc20Token).safeTransferFrom(sender, strategy.depositor, actualTokenCost);
         } else if (strategy.paymasterMode == Mode.FixedRate) {
             emit GasPaidInERC20(address(strategy.erc20Token), actualOpCost, strategy.exchangeRate);
             IERC20(strategy.erc20Token).safeTransferFrom(sender, strategy.depositor, strategy.exchangeRate);
         }
 
-        // In any of the modes, subtract the cost to the right depositor
-        if (strategy.depositor != owner()) {
-            totalDepositorBalances -= actualOpCost;
-            depositorBalances[strategy.depositor] -= actualOpCost;
-            emit GasBalanceDeducted(strategy.depositor, actualOpCost);
+        // Settle against the reserved maxOpCost so unused reservation is refunded without underflow
+        uint256 chargedOpCost = actualOpCost < maxOpCost ? actualOpCost : maxOpCost;
+        uint256 refund = maxOpCost - chargedOpCost;
+        if (refund > 0) {
+            depositorBalances[strategy.depositor] += refund;
+            totalDepositorBalances += refund;
         }
+        emit GasBalanceDeducted(strategy.depositor, chargedOpCost);
     }
 
     /**
@@ -206,6 +217,8 @@ contract OpenfortPaymasterV2 is BaseOpenfortPaymaster {
      */
     function deposit() public payable override {
         if (msg.sender != owner()) revert("Not Owner: use depositFor() instead");
+        depositorBalances[msg.sender] += msg.value;
+        totalDepositorBalances += msg.value;
         entryPoint.depositTo{value: msg.value}(address(this));
         emit GasDeposited(msg.sender, msg.sender, msg.value);
     }
@@ -214,8 +227,18 @@ contract OpenfortPaymasterV2 is BaseOpenfortPaymaster {
      * @inheritdoc BaseOpenfortPaymaster
      */
     function withdrawTo(address payable _withdrawAddress, uint256 _amount) public override onlyOwner {
-        if (_amount > getDepositFor(msg.sender)) {
-            revert OpenfortErrorsAndEvents.InsufficientBalance(_amount, getDepositFor(msg.sender));
+        uint256 epBalance = entryPoint.balanceOf(address(this));
+        uint256 ownerBalance = depositorBalances[msg.sender];
+        uint256 otherDepositorBalances = totalDepositorBalances - ownerBalance;
+        uint256 available = epBalance > otherDepositorBalances ? epBalance - otherDepositorBalances : 0;
+        if (_amount > available) {
+            revert OpenfortErrorsAndEvents.InsufficientBalance(_amount, available);
+        }
+        uint256 surplus = epBalance > totalDepositorBalances ? epBalance - totalDepositorBalances : 0;
+        if (_amount > surplus) {
+            uint256 fromTracked = _amount - surplus;
+            depositorBalances[msg.sender] = ownerBalance - fromTracked;
+            totalDepositorBalances -= fromTracked;
         }
         entryPoint.withdrawTo(_withdrawAddress, _amount);
         emit GasWithdrawn(msg.sender, _withdrawAddress, _amount);
@@ -282,8 +305,15 @@ contract OpenfortPaymasterV2 is BaseOpenfortPaymaster {
      * they will now be part of the owner's deposit.
      */
     function acceptOwnership() public override {
-        totalDepositorBalances -= depositorBalances[pendingOwner()];
-        depositorBalances[pendingOwner()] = 0;
+        address oldOwner = owner();
+        address newOwner = pendingOwner();
         super.acceptOwnership();
+        if (oldOwner != newOwner) {
+            uint256 oldOwnerBalance = depositorBalances[oldOwner];
+            if (oldOwnerBalance > 0) {
+                depositorBalances[oldOwner] = 0;
+                depositorBalances[newOwner] += oldOwnerBalance;
+            }
+        }
     }
 }

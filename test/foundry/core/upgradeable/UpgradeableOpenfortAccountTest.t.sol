@@ -1341,9 +1341,9 @@ contract UpgradeableOpenfortAccountTest is OpenfortBaseTest {
         address[] memory emptyWhitelist;
         IBaseRecoverableAccount openfortAccount = IBaseRecoverableAccount(payable(accountAddress));
 
-        // Original owner registers a session key
+        // Original owner registers an unrestricted master session key (only master keys are valid for ERC-1271)
         vm.prank(openfortAdmin);
-        openfortAccount.registerSessionKey(sessionKey, 0, 2 ** 48 - 1, 100, emptyWhitelist);
+        openfortAccount.registerSessionKey(sessionKey, 0, 2 ** 48 - 1, 2 ** 48 - 1, emptyWhitelist);
 
         string memory messageToSign = "Signed by Owner";
         bytes32 hash = keccak256(abi.encodePacked(messageToSign));
