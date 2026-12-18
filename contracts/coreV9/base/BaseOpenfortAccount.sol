@@ -67,6 +67,33 @@ abstract contract BaseOpenfortAccount is
 
     mapping(address sessionKey => SessionKeyStruct sessionKeyData) public sessionKeys;
 
+    /// @custom:storage-location erc7201:openfort.storage.BaseOpenfortAccount.SessionKeyWhitelist
+    struct SessionKeyWhitelistStorage {
+        mapping(address sessionKey => uint256 epoch) registrationEpoch;
+        mapping(address sessionKey => mapping(uint256 epoch => mapping(address contractAddress => bool allowed)))
+            whitelistByEpoch;
+    }
+
+    // keccak256(abi.encode(uint256(keccak256("openfort.storage.BaseOpenfortAccount.SessionKeyWhitelist")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 private constant SESSION_KEY_WHITELIST_STORAGE_LOCATION =
+        0xe7534c8b8e2021032322663c62277f30a33e5f80d4413e043ebb3879b6808800;
+
+    function _getSessionKeyWhitelistStorage() private pure returns (SessionKeyWhitelistStorage storage $) {
+        bytes32 slot = SESSION_KEY_WHITELIST_STORAGE_LOCATION;
+        assembly {
+            $.slot := slot
+        }
+    }
+
+    function _isSessionKeyWhitelisted(address _sessionKey, address _target) internal view returns (bool) {
+        SessionKeyWhitelistStorage storage $ = _getSessionKeyWhitelistStorage();
+        uint256 epoch = $.registrationEpoch[_sessionKey];
+        if (epoch == 0) {
+            return sessionKeys[_sessionKey].whitelist[_target];
+        }
+        return $.whitelistByEpoch[_sessionKey][epoch][_target];
+    }
+
     receive() external payable virtual {}
 
     constructor() {
@@ -94,18 +121,15 @@ abstract contract BaseOpenfortAccount is
         if (owner() == signer) return MAGICVALUE;
 
         SessionKeyStruct storage sessionKey = sessionKeys[signer];
-        // If the signer is a session key that is still valid
+        // Only unrestricted master session keys within their validity window registered by the current owner can sign arbitrary hashes
         if (
-            sessionKey.validUntil == 0 || sessionKey.validAfter > block.timestamp
-                || sessionKey.validUntil < block.timestamp || (!sessionKey.masterSessionKey && sessionKey.limit < 1)
+            !sessionKey.masterSessionKey || sessionKey.whitelisting || sessionKey.validUntil == 0
+                || sessionKey.validAfter > block.timestamp || sessionKey.validUntil < block.timestamp
+                || sessionKey.registrarAddress != owner()
         ) {
             return 0xffffffff;
-        } // Not owner or session key revoked
-        else if (sessionKey.registrarAddress != owner()) {
-            return 0xffffffff;
-        } else {
-            return MAGICVALUE;
         }
+        return MAGICVALUE;
     }
 
     /*
@@ -142,7 +166,7 @@ abstract contract BaseOpenfortAccount is
             }
 
             // If there is no whitelist or there is, but the target is whitelisted, return true
-            if (!sessionKey.whitelisting || sessionKey.whitelist[toContract]) return true;
+            if (!sessionKey.whitelisting || _isSessionKeyWhitelisted(_sessionKey, toContract)) return true;
 
             return false; // All other cases, deny
         } else if (funcSelector == EXECUTEBATCH_SELECTOR) {
@@ -163,7 +187,10 @@ abstract contract BaseOpenfortAccount is
                 if (toContracts[i] == address(this)) return false;
 
                 // If not masterSessionKey, check whitelist
-                if (!sessionKey.masterSessionKey && sessionKey.whitelisting && !sessionKey.whitelist[toContracts[i]]) {
+                if (
+                    !sessionKey.masterSessionKey && sessionKey.whitelisting
+                        && !_isSessionKeyWhitelisted(_sessionKey, toContracts[i])
+                ) {
                     return false;
                 }
                 unchecked {
@@ -226,9 +253,11 @@ abstract contract BaseOpenfortAccount is
         require(_validAfter < _validUntil, "_validAfter must be lower than _validUntil");
         require(sessionKeys[_key].validUntil == 0, "SessionKey already registered");
         require(_whitelist.length < 11, "Whitelist too big");
+        SessionKeyWhitelistStorage storage $ = _getSessionKeyWhitelistStorage();
+        uint256 epoch = ++$.registrationEpoch[_key];
         uint256 i;
         for (i; i < _whitelist.length;) {
-            sessionKeys[_key].whitelist[_whitelist[i]] = true;
+            $.whitelistByEpoch[_key][epoch][_whitelist[i]] = true;
             unchecked {
                 ++i;
             }
@@ -238,6 +267,7 @@ abstract contract BaseOpenfortAccount is
             sessionKeys[_key].whitelisting = true;
             sessionKeys[_key].masterSessionKey = false;
         } else {
+            sessionKeys[_key].whitelisting = false;
             // If there is some limit, it is not a masterSessionKey
             if (_limit == ((2 ** 48) - 1)) sessionKeys[_key].masterSessionKey = true;
             else sessionKeys[_key].masterSessionKey = false;
@@ -258,9 +288,12 @@ abstract contract BaseOpenfortAccount is
     function revokeSessionKey(address _key) external virtual {
         _requireFromEntryPointOrOwner();
         if (sessionKeys[_key].validUntil != 0) {
+            SessionKeyWhitelistStorage storage $ = _getSessionKeyWhitelistStorage();
+            ++$.registrationEpoch[_key];
             sessionKeys[_key].validUntil = 0;
             sessionKeys[_key].limit = 0;
             sessionKeys[_key].masterSessionKey = false;
+            sessionKeys[_key].whitelisting = false;
             sessionKeys[_key].registrarAddress = address(0);
             emit SessionKeyRevoked(_key);
         }
